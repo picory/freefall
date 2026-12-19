@@ -1,0 +1,80 @@
+name: Sync fork with upstream
+
+# picory/freefall은 walidboulanouar/freefall을 추적하는 포크다.
+# 정책: upstream이 갱신되면 포크 main도 따라가고, 포크에 자체 커밋이 생겨 갈라지면
+#       로컬 커밋을 버리고(백업 태그로 보존) upstream을 채택한다 — 2026-12-19 사용자 결정.
+#
+# 동작:
+#   - 동일         : 할 일 없음
+#   - fast-forward : 포크가 upstream의 조상 → 빨리감기 (안전, 아무것도 안 잃음)
+#   - 갈라짐       : 포크 상태를 fork-backup-<날짜> 태그로 백업 → upstream 채택(강제) → 이슈로 알림
+on:
+  schedule:
+    - cron: "23 4 * * *"   # 매일 04:23 UTC (정각 회피)
+  workflow_dispatch:        # 손으로 실행
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync fork main with upstream main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          UPSTREAM_URL="https://github.com/walidboulanouar/freefall.git"
+
+          git fetch --no-tags origin main
+          git fetch --no-tags "$UPSTREAM_URL" main
+
+          FORK=$(git rev-parse origin/main)
+          UPSTREAM=$(git rev-parse FETCH_HEAD)
+          echo "fork      : $FORK"
+          echo "upstream  : $UPSTREAM"
+
+          if [ "$FORK" = "$UPSTREAM" ]; then
+            echo "이미 동기화됨 — 할 일 없음."
+            exit 0
+          fi
+
+          if git merge-base --is-ancestor "$FORK" "$UPSTREAM"; then
+            echo "fast-forward: $FORK -> $UPSTREAM"
+            git push origin "${UPSTREAM}:refs/heads/main"
+            echo "동기화 완료 (fast-forward)."
+            exit 0
+          fi
+
+          # 갈라짐 — 정책: 로컬 커밋을 버리고 upstream 채택 (백업 태그로 보존)
+          BACKUP="fork-backup-$(date -u +%Y%m%d-%H%M%S)"
+          echo "갈라짐 — 포크 상태를 태그 ${BACKUP} 으로 백업 후 upstream을 채택한다."
+          git tag "$BACKUP" "$FORK"
+          git push origin "$BACKUP"
+          git push --force origin "${UPSTREAM}:refs/heads/main"
+
+          DISCARDED=$(git log --oneline "${UPSTREAM}..${FORK}" | head -30)
+          {
+            echo "## 포크가 upstream과 갈라져서 자동 정리했습니다"
+            echo ""
+            echo "- 정책: 로컬 커밋을 버리고 upstream 채택 (2026-12-19 사용자 결정)"
+            echo "- 백업 태그: \`${BACKUP}\` — 살리려면 \`git checkout ${BACKUP}\` 또는 \`git branch 새이름 ${BACKUP}\`"
+            echo ""
+            echo "버려진(백업된) 포크 커밋:"
+            echo '```'
+            echo "$DISCARDED"
+            echo '```'
+          } > issue-body.md
+
+          gh issue create \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Fork auto-synced to upstream (local commits backed up as ${BACKUP})" \
+            --body-file issue-body.md \
+            || echo "이슈 생성 실패(무시) — 백업 태그 ${BACKUP} 은 남아 있으니 커밋은 유실되지 않았다."
